@@ -24,7 +24,8 @@ DEFAULT_CLIPS_DIR = OUTPUT_DIR / "clips"
 DEFAULT_FINAL_DIR = OUTPUT_DIR / "final"
 MIN_DURATION = 0.01
 MAX_LINES = 2
-MAX_LINE_CHARS = 30
+# Keep lines short enough that 58pt bold text fits inside the padded caption box.
+MAX_LINE_CHARS = 26
 
 
 class SubtitleError(RuntimeError):
