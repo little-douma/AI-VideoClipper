@@ -29,7 +29,16 @@ DEFAULT_OUTPUT = OUTPUT_DIR / "clips_plan.json"
 MIN_DURATION = 15.0
 MAX_DURATION = 60.0
 VISUAL_SCAN_WINDOW = 45.0
-MAX_VISUAL_CANDIDATES = 14
+MAX_VISUAL_SCAN = 24
+MAX_VISION_RANK = 12
+MAX_CLIPS_FINAL = 5
+# Long-form support: never send a multi-hour transcript in one Ollama call.
+# Each chunk is small enough for qwen2.5:3b; results are merged and ranked.
+CHUNK_WINDOW_SECONDS = 600.0  # 10 minutes
+CHUNK_OVERLAP_SECONDS = 30.0
+MAX_CLIPS_PER_CHUNK = 3
+# Per-request budget. Chunking keeps prompts small; this is not a substitute for chunking.
+DEFAULT_OLLAMA_TIMEOUT = 180.0
 
 
 class MomentSelectionError(RuntimeError):
@@ -84,7 +93,38 @@ def _transcript_for_prompt(segments: list[TranscriptSegment]) -> str:
     return "\n".join(f"[{segment.segment_id}] {segment.text}" for segment in segments)
 
 
-def _build_prompt(segments: list[TranscriptSegment]) -> str:
+def _chunk_segments(
+    segments: list[TranscriptSegment],
+    *,
+    window_seconds: float = CHUNK_WINDOW_SECONDS,
+    overlap_seconds: float = CHUNK_OVERLAP_SECONDS,
+) -> list[list[TranscriptSegment]]:
+    """Split a long transcript into overlapping time windows for local LLM calls."""
+    if not segments:
+        return []
+    total_start = segments[0].start
+    total_end = segments[-1].end
+    duration = total_end - total_start
+    if duration <= window_seconds:
+        return [segments]
+
+    chunks: list[list[TranscriptSegment]] = []
+    cursor = total_start
+    while cursor < total_end:
+        chunk_end = min(total_end, cursor + window_seconds)
+        chunk = [segment for segment in segments if segment.end > cursor and segment.start < chunk_end]
+        if chunk and (not chunks or chunk[0].segment_id != chunks[-1][0].segment_id or chunk[-1].segment_id != chunks[-1][-1].segment_id):
+            chunks.append(chunk)
+        if chunk_end >= total_end:
+            break
+        next_cursor = chunk_end - overlap_seconds
+        if next_cursor <= cursor:
+            next_cursor = cursor + window_seconds
+        cursor = next_cursor
+    return chunks or [segments]
+
+
+def _build_prompt(segments: list[TranscriptSegment], *, max_clips: int = MAX_CLIPS_FINAL) -> str:
     transcript_text = _transcript_for_prompt(segments)
     return f"""You select highlights for Instagram Reels and YouTube Shorts from a transcript.
 
@@ -92,7 +132,7 @@ Return JSON only, with this exact top-level shape:
 {{"clips": [{{"segment_ids": [12, 13, 14], "suggested_hook": "...", "why_engaging": "...", "engagement_score": 8}}]}}
 
 Rules:
-- Select at most five non-overlapping moments.
+- Select at most {max_clips} non-overlapping moments.
 - Return segment_ids only; never return timestamps.
 - Every segment_ids list must contain valid IDs from the transcript and must be contiguous in the order shown.
 - Python will calculate timestamps from the first and last selected original segments.
@@ -101,7 +141,7 @@ Rules:
 - Look for interesting conversations, humour, unexpected events, strong reactions, surprising information, stories, and curiosity-provoking moments.
 - engagement_score must be an integer from 1 to 10. Do not claim virality.
 - If a candidate range would be shorter than 15 seconds or longer than 60 seconds, do not return it.
-- If there are fewer than five valid moments, return fewer. If none qualify, return an empty clips array.
+- If there are fewer than {max_clips} valid moments, return fewer. If none qualify, return an empty clips array.
 
 Numbered transcript segments:
 {transcript_text}
@@ -169,7 +209,7 @@ def _segment_ids(value: Any) -> list[int]:
             raise MomentSelectionError("segment IDs must be integers")
         ids.append(segment_id)
     if len(ids) != len(set(ids)):
-            raise MomentSelectionError("segment_ids contains duplicates")
+        raise MomentSelectionError("segment_ids contains duplicates")
     return ids
 
 
@@ -228,6 +268,8 @@ def _validate_candidates(
     segments: list[TranscriptSegment],
     *,
     allow_empty: bool = False,
+    max_clips: int = MAX_CLIPS_FINAL,
+    enforce_non_overlap: bool = True,
 ) -> list[dict[str, Any]]:
     if isinstance(raw, dict):
         candidates = raw.get("clips")
@@ -236,8 +278,8 @@ def _validate_candidates(
     if not isinstance(candidates, list):
         LOGGER.error("Invalid Ollama JSON structure: expected a top-level clips list")
         raise MomentSelectionError("Ollama response must contain a clips list")
-    if len(candidates) > 5:
-        raise MomentSelectionError("Ollama returned more than five clips")
+    if len(candidates) > max_clips:
+        raise MomentSelectionError(f"Ollama returned more than {max_clips} clips")
 
     positions = {segment.segment_id: position for position, segment in enumerate(segments)}
     validated: list[dict[str, Any]] = []
@@ -253,10 +295,64 @@ def _validate_candidates(
         raise MomentSelectionError("Ollama returned no valid clip candidates")
 
     validated.sort(key=lambda clip: clip["start"])
-    for previous, current in zip(validated, validated[1:]):
-        if current["start"] < previous["end"]:
-            raise MomentSelectionError("Selected clips overlap")
+    if enforce_non_overlap:
+        for previous, current in zip(validated, validated[1:]):
+            if current["start"] < previous["end"]:
+                raise MomentSelectionError("Selected clips overlap")
     return validated
+
+
+def _merge_non_overlapping(clips: list[dict[str, Any]], *, limit: int = MAX_CLIPS_FINAL) -> list[dict[str, Any]]:
+    """Keep the strongest non-overlapping clips, then return them in timeline order."""
+    ranked = sorted(clips, key=lambda item: (-float(item.get("engagement_score", 0)), item["start"]))
+    selected: list[dict[str, Any]] = []
+    for candidate in ranked:
+        if any(candidate["start"] < existing["end"] and existing["start"] < candidate["end"] for existing in selected):
+            continue
+        selected.append(candidate)
+        if len(selected) == limit:
+            break
+    return sorted(selected, key=lambda item: item["start"])
+
+
+def _ask_ollama_for_clips(
+    segments: list[TranscriptSegment],
+    *,
+    model: str,
+    ollama_url: str,
+    timeout: float,
+    post: Callable[..., requests.Response],
+    max_clips: int,
+) -> list[dict[str, Any]]:
+    """Request clip candidates for one transcript window and validate the response."""
+    prompt = _build_prompt(segments, max_clips=max_clips)
+    LOGGER.debug(
+        "Ollama prompt prepared: %d characters across %d segments (max_clips=%d)",
+        len(prompt),
+        len(segments),
+        max_clips,
+    )
+    try:
+        response = post(
+            ollama_url,
+            json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        raw_response = payload.get("response") if isinstance(payload, dict) else None
+    except (requests.RequestException, ValueError) as exc:
+        raise MomentSelectionError(f"Ollama is unavailable or returned an invalid response: {exc}") from exc
+    if not isinstance(raw_response, str):
+        raise MomentSelectionError("Ollama response did not contain a JSON response string")
+    LOGGER.debug("Ollama raw response: %s", _truncate(raw_response))
+    return _validate_candidates(
+        _parse_json_response(raw_response),
+        segments,
+        allow_empty=True,
+        max_clips=max_clips,
+        enforce_non_overlap=True,
+    )
 
 
 def _locate_source_video() -> Path | None:
@@ -268,16 +364,25 @@ def _locate_source_video() -> Path | None:
 
 
 def _visual_candidate_ranges(segments: list[TranscriptSegment]) -> list[list[int]]:
-    """Create bounded, segment-aligned visual scan intervals across the video."""
+    """Sample fixed-length, segment-aligned visual windows evenly across the timeline.
+
+    Long videos must not use equal partitions of the full duration (those windows
+    exceed 60s and get discarded). Instead, place short 15–60s probes across the run.
+    """
     duration = segments[-1].end - segments[0].start
     if duration < MIN_DURATION:
         return []
     window = min(VISUAL_SCAN_WINDOW, MAX_DURATION)
-    count = min(MAX_VISUAL_CANDIDATES, max(1, math.ceil(duration / window)))
+    count = min(MAX_VISUAL_SCAN, max(1, int(duration // max(window, 1.0))))
     ranges: list[list[int]] = []
     for index in range(count):
-        start = segments[0].start + index * duration / count
-        end = segments[0].start + (index + 1) * duration / count
+        if count == 1:
+            center = segments[0].start + duration / 2.0
+        else:
+            center = segments[0].start + (index + 0.5) * duration / count
+        start = max(segments[0].start, center - window / 2.0)
+        end = min(segments[-1].end, start + window)
+        start = max(segments[0].start, end - window)
         positions = [
             position for position, segment in enumerate(segments)
             if segment.end > start and segment.start < end
@@ -411,12 +516,17 @@ def _visualize_and_rank(
     timeout: float,
     post: Callable[..., requests.Response],
 ) -> list[dict[str, Any]]:
-    if not candidates or source is None or not vision_model:
-        return sorted(candidates, key=lambda item: (-_evidence_score(item, None), item["start"]))[:5]
-    LOGGER.info("Analyzing %d candidate intervals with local vision model %s", len(candidates), vision_model)
+    if not candidates:
+        return []
+    # Cap expensive vision calls on long-form runs; keep the strongest pre-rank first.
+    pre_ranked = sorted(candidates, key=lambda item: (-_evidence_score(item, None), item["start"]))
+    if source is None or not vision_model:
+        return _merge_non_overlapping(pre_ranked, limit=MAX_CLIPS_FINAL)
+    vision_pool = pre_ranked[:MAX_VISION_RANK]
+    LOGGER.info("Analyzing %d candidate intervals with local vision model %s", len(vision_pool), vision_model)
     enriched: list[dict[str, Any]] = []
     seen_events: set[str] = set()
-    for candidate in candidates:
+    for candidate in vision_pool:
         visual = _request_visual_evidence(source, candidate, model=vision_model, ollama_url=ollama_url, timeout=timeout, post=post)
         item = dict(candidate)
         if visual:
@@ -430,15 +540,7 @@ def _visualize_and_rank(
             item["why_engaging"] = f"{candidate['why_engaging']} Visible evidence: {visual['visual_description']}"
         item["engagement_score"] = _evidence_score(item, visual)
         enriched.append(item)
-    enriched.sort(key=lambda item: (-item["engagement_score"], item["start"]))
-    selected: list[dict[str, Any]] = []
-    for candidate in enriched:
-        if any(candidate["start"] < existing["end"] and existing["start"] < candidate["end"] for existing in selected):
-            continue
-        selected.append(candidate)
-        if len(selected) == 5:
-            break
-    return sorted(selected, key=lambda item: item["start"])
+    return _merge_non_overlapping(enriched, limit=MAX_CLIPS_FINAL)
 
 
 def _discover_vision_model(ollama_url: str, timeout: float) -> str | None:
@@ -480,12 +582,16 @@ def select_moments(
     *,
     ollama_url: str = OLLAMA_URL,
     model: str = OLLAMA_MODEL,
-    timeout: float = 120.0,
+    timeout: float = DEFAULT_OLLAMA_TIMEOUT,
     post: Callable[..., requests.Response] = requests.post,
     vision_model: str | None = None,
     source_video: Path | None = None,
 ) -> Path:
-    """Ask local Ollama for segment IDs, validate them, and save a clips plan."""
+    """Ask local Ollama for segment IDs, validate them, and save a clips plan.
+
+    Long transcripts (multi-hour) are split into overlapping windows so each
+    Ollama request stays bounded. Candidates are merged and ranked afterward.
+    """
     if not transcript_path.is_file():
         raise FileNotFoundError(transcript_path)
     try:
@@ -495,31 +601,48 @@ def select_moments(
     if not isinstance(transcript, dict):
         raise MomentSelectionError("Transcript JSON must contain an object")
     segments = _load_segments(transcript)
-    prompt = _build_prompt(segments)
-    LOGGER.info("Asking local Ollama model %s to select segment ranges", model)
-    LOGGER.debug(
-        "Ollama prompt prepared: %d characters; response schema requires clips[].segment_ids, "
-        "suggested_hook, why_engaging, and engagement_score",
-        len(prompt),
+    chunks = _chunk_segments(segments)
+    duration = segments[-1].end - segments[0].start
+    LOGGER.info(
+        "Asking local Ollama model %s to select segment ranges across %d chunk(s) "
+        "(%.1f min transcript)",
+        model,
+        len(chunks),
+        duration / 60.0,
     )
-    try:
-        response = post(
-            ollama_url,
-            json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        raw_response = payload.get("response") if isinstance(payload, dict) else None
-    except (requests.RequestException, ValueError) as exc:
-        raise MomentSelectionError(f"Ollama is unavailable or returned an invalid response: {exc}") from exc
-    if not isinstance(raw_response, str):
-        raise MomentSelectionError("Ollama response did not contain a JSON response string")
-    LOGGER.debug("Ollama raw response: %s", _truncate(raw_response))
 
     # Transcript candidates are useful evidence, but invalid ranges must not
     # prevent the visual scan from running for gameplay-heavy videos.
-    clips = _validate_candidates(_parse_json_response(raw_response), segments, allow_empty=True)
+    clips: list[dict[str, Any]] = []
+    max_clips = MAX_CLIPS_FINAL if len(chunks) == 1 else MAX_CLIPS_PER_CHUNK
+    for index, chunk in enumerate(chunks, start=1):
+        LOGGER.info(
+            "Moment selection chunk %d/%d: segments %d-%d (%.1f-%.1fs)",
+            index,
+            len(chunks),
+            chunk[0].segment_id,
+            chunk[-1].segment_id,
+            chunk[0].start,
+            chunk[-1].end,
+        )
+        try:
+            chunk_clips = _ask_ollama_for_clips(
+                chunk,
+                model=model,
+                ollama_url=ollama_url,
+                timeout=timeout,
+                post=post,
+                max_clips=max_clips,
+            )
+        except MomentSelectionError as exc:
+            # One bad/slow chunk should not wipe a multi-hour run; continue scanning.
+            # Short single-chunk videos still fail fast with the original error.
+            if len(chunks) == 1:
+                raise
+            LOGGER.warning("Chunk %d/%d failed (%s); continuing with remaining chunks", index, len(chunks), exc)
+            continue
+        clips.extend(chunk_clips)
+    clips = _merge_non_overlapping(clips, limit=max(MAX_CLIPS_FINAL * 2, MAX_VISION_RANK))
 
     source = source_video if source_video is not None else _locate_source_video()
     if source is not None:
@@ -555,7 +678,16 @@ def select_moments(
         )
     if not clips:
         raise MomentSelectionError("No evidence-backed clip candidates remained")
-    result = {"model": model, "source_transcript": str(transcript_path), "clips": clips}
+    result = {
+        "model": model,
+        "source_transcript": str(transcript_path),
+        "selection": {
+            "chunk_count": len(chunks),
+            "chunk_window_seconds": CHUNK_WINDOW_SECONDS,
+            "transcript_duration_seconds": duration,
+        },
+        "clips": clips,
+    }
     write_json(result, output_path)
     LOGGER.info("Saved %d validated clips to %s", len(clips), output_path)
     return output_path

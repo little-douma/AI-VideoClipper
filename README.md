@@ -10,7 +10,7 @@ Local pipeline that turns a YouTube video into short-form clips with burn-in sub
 
 1. Downloads an authorized YouTube video  
 2. Extracts audio and transcribes it with MLX Whisper  
-3. Asks a local Ollama text model to pick 15–60s highlight moments  
+3. Asks a local Ollama text model to pick 15–60s highlight moments (long videos are split into ~10‑minute transcript chunks so a 4–5 hour source still works)  
 4. Optionally uses a local vision model to score gameplay/visual interest  
 5. Renders vertical/short clips with FFmpeg  
 6. Burns native subtitles onto the finals  
@@ -143,7 +143,12 @@ Live logs also append to `logs/app.log`.
 
 ### Expected runtime
 
-Depends on video length, disk speed, and whether models are cached. A ~10–12 minute video often takes on the order of **15–40 minutes** end to end (download + transcription + vision scoring + render + subtitles + social text).
+Depends on video length, disk speed, and whether models are cached.
+
+- **~10–15 minute video:** often **15–40 minutes** end to end  
+- **Multi-hour / up to ~4–5 hours:** transcription dominates; moment selection runs **per ~10‑minute chunk** (not one giant Ollama prompt), then merges the best highlights. Plan for **hours**, not minutes, and keep plenty of free disk for the download + renders.
+
+Ollama timeouts alone are not the long-video strategy — chunking keeps each model call bounded while still covering the full timeline.
 
 ### Resume from local artifacts
 
@@ -219,8 +224,8 @@ Install yt-dlp and reopen the terminal: `brew install yt-dlp`.
 **`Download already exists`**  
 The downloader refuses to overwrite. Delete the matching file under `downloads/` (or the run’s downloads folder) and retry.
 
-**Ollama connection errors**  
-Ensure `ollama serve` is running and models are pulled (`ollama list`).
+**Ollama connection / timeout errors**  
+Ensure `ollama serve` is running and models are pulled (`ollama list`). For long videos the selector chunks the transcript (~10 minutes each); a single timed-out chunk is skipped and the run continues. If every chunk fails, free RAM/CPU and resume from the saved transcript.
 
 **`Swift is required for native subtitle rasterization`**  
 Install Xcode Command Line Tools: `xcode-select --install`.

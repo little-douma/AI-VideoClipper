@@ -8,8 +8,10 @@ import requests
 from unittest.mock import patch
 
 from app.moment_selector import (
+    CHUNK_WINDOW_SECONDS,
     MomentSelectionError,
     TranscriptSegment,
+    _chunk_segments,
     _evidence_score,
     _parse_visual_evidence,
     _visualize_and_rank,
@@ -215,6 +217,63 @@ class MomentSelectorTests(unittest.TestCase):
         self.assertTrue(saved["clips"])
         self.assertTrue(request_visual.called)
         self.assertTrue(all(clip["engagement_score"] >= 7 for clip in saved["clips"]))
+
+    def test_chunk_segments_keeps_short_transcripts_as_one_window(self):
+        segments = [
+            TranscriptSegment(0, 0.0, 10.0, "a"),
+            TranscriptSegment(1, 10.0, 40.0, "b"),
+        ]
+        chunks = _chunk_segments(segments, window_seconds=600.0, overlap_seconds=30.0)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0], segments)
+
+    def test_chunk_segments_splits_long_transcripts_with_overlap(self):
+        segments = [
+            TranscriptSegment(index, float(index * 60), float(index * 60 + 60), f"seg {index}")
+            for index in range(30)  # 30 minutes
+        ]
+        chunks = _chunk_segments(segments, window_seconds=600.0, overlap_seconds=30.0)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertLessEqual(chunks[0][-1].end - chunks[0][0].start, 600.0 + 60.0)
+        # Adjacent chunks should overlap in time.
+        self.assertLess(chunks[1][0].start, chunks[0][-1].end)
+
+    def test_long_transcript_queries_ollama_per_chunk(self):
+        segments = []
+        for index in range(40):
+            start = float(index * 60)
+            segments.append({"id": index, "start": start, "end": start + 60.0, "text": f"Story beat {index} continues."})
+        long_path = self.root / "long_transcript.json"
+        long_path.write_text(json.dumps({"segments": segments}), encoding="utf-8")
+
+        calls: list[str] = []
+
+        def post(url, **kwargs):
+            prompt = kwargs["json"]["prompt"]
+            calls.append(prompt)
+            # Return one valid contiguous 3-segment clip from IDs mentioned near the end of the chunk prompt.
+            ids = [int(match) for match in __import__("re").findall(r"\[(\d+)\]", prompt)]
+            clip_ids = ids[1:4] if len(ids) >= 4 else ids[:3]
+            if len(clip_ids) < 2:
+                clip_ids = ids[:2]
+            # Ensure duration 15-60: our segments are 60s each so need exactly 1 segment... wait 60s is OK max.
+            # Single 60s segment is valid; use one id.
+            chosen = [clip_ids[0]] if clip_ids else [ids[0]]
+            # Prefer two consecutive if available for richer excerpt, but 2*60=120 > 60 — use one.
+            return self.response([{
+                "segment_ids": chosen,
+                "suggested_hook": f"Hook {chosen[0]}",
+                "why_engaging": f"Strong beat at segment {chosen[0]}.",
+                "engagement_score": 8,
+            }])
+
+        path = select_moments(long_path, self.root / "long_plan.json", post=post)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertLessEqual(len(saved["clips"]), 5)
+        self.assertGreaterEqual(saved["selection"]["chunk_count"], 3)
+        self.assertEqual(saved["selection"]["chunk_window_seconds"], CHUNK_WINDOW_SECONDS)
+        self.assertTrue(saved["clips"])
 
 
 if __name__ == "__main__":
