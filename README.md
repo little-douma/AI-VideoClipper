@@ -182,8 +182,19 @@ Useful when debugging a single stage:
 | `python -m app.clip_renderer` | Render clips from a plan |
 | `python -m app.subtitle_generator` | Burn subtitles onto rendered clips |
 | `python -m app.social_generator` | Generate social metadata JSON |
+| `python -m app.clean` | Clear generated downloads, runs, logs, temp, caches |
 
 Defaults for the stage CLIs point at files under `output/` (see each module’s argparse help).
+
+### Clear generated files
+
+After a run (or when disk is tight), wipe local artifacts without touching source code or `.venv`:
+
+```bash
+python -m app.clean
+```
+
+This empties `downloads/`, `output/` (including `output/runs/`), `temp/`, and `logs/`, restores `.gitkeep` placeholders, and removes `__pycache__` / `.pytest_cache` under the repo. Pass `--keep-caches` to leave Python caches alone.
 
 ---
 
@@ -203,6 +214,7 @@ AI-VideoClipper/
 │   ├── subtitle_generator.py
 │   ├── subtitle_rasterizer.swift
 │   ├── social_generator.py
+│   ├── clean.py                 # Clear generated artifacts
 │   └── utils.py
 ├── tests/
 ├── downloads/                   # Local downloads (gitignored)
@@ -237,7 +249,7 @@ The media stages succeeded, but social metadata quality checks (hashtags/keyword
 Inspect `logs/app.log` and the run’s `run_report.json`. Re-run with `--source-video`, `--transcript`, `--clips-plan`, and `--clips-dir` pointing at the completed artifacts to skip earlier stages.
 
 **Disk space**  
-Source videos and rendered clips can use several GB. Clear old folders under `output/runs/` and `downloads/` when finished.
+Source videos and rendered clips can use several GB. Clear them with `python -m app.clean` when finished.
 
 ---
 
