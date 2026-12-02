@@ -261,4 +261,4 @@ Only process videos you have the right to download and reuse. Respect YouTube’
 
 ## License
 
-Add a license of your choice if you plan to publish the repository publicly.
+This project is licensed under the [MIT License](LICENSE).
